@@ -85,3 +85,7 @@ RoomRadar 是給大學生使用的租屋媒合課程專題。此版本採用免�
 - Cloudflare Workers／Pages Functions 與 D1 免費額度有每日請求、讀取及寫入上限，適合課堂展示與小型 MVP；超出免費上限時請求會受限。
 - D1 是持久化資料庫；請在 Cloudflare D1 Console 管理資料。`main.py` 是本機 FastAPI＋SQLite 示範版，不是 Cloudflare Pages 的線上執行後端。
 - 示範房源不是實際租屋承諾。正式面向公眾前應加上資料隱私告知、房源審核、檢舉和備份流程。
+
+
+## Cloudflare GitHub 連線
+若 Pages 顯示 Git 帳號連線中斷，請在 GitHub 帳號的 Cloudflare Workers and Pages App 設定中，確認已授權 `Wayne318141/final-room-radar`。
