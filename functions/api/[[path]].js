@@ -1,6 +1,7 @@
 const allowedEquipment = new Set(["冷氣", "洗衣機", "冰箱", "獨立衛浴", "網路", "陽台", "可開伙", "電梯", "管理室", "書桌"]);
 const allowedRoomTypes = new Set(["獨立套房", "雅房", "整層住家"]);
 const maxPosterSize = 1_500_000;
+const APP_VERSION = "1.1.0";
 
 function responseJson(body, status = 200, headers = {}) {
   return new Response(JSON.stringify(body), {
@@ -142,7 +143,74 @@ async function storePoster(db, listingId, file) {
   return { storedName: key, size: file.size };
 }
 
-async function handle(request, env) {
+const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+async function deliverTelegramNotification(db, notificationId, env) {
+  const token = env.TELEGRAM_BOT_TOKEN;
+  const chatId = env.TELEGRAM_CHAT_ID;
+  if (!token || !chatId) {
+    await db.prepare("UPDATE notifications SET status = 'disabled', last_error = 'Telegram 尚未設定' WHERE id = ?")
+      .bind(notificationId).run();
+    return;
+  }
+
+  const notification = await first(db, "SELECT message FROM notifications WHERE id = ?", notificationId);
+  if (!notification) return;
+  const delays = [0, 1000, 2000];
+  for (let index = 0; index < delays.length; index += 1) {
+    if (delays[index]) await wait(delays[index]);
+    const attempt = index + 1;
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 4000);
+      let response;
+      try {
+        response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ chat_id: chatId, text: notification.message }),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+      const result = await response.json().catch(() => ({}));
+      if (response.ok && result.ok === true) {
+        await db.prepare("UPDATE notifications SET status = 'sent', attempt_count = ?, last_error = NULL, sent_at = CURRENT_TIMESTAMP WHERE id = ?")
+          .bind(attempt, notificationId).run();
+        return;
+      }
+      const safeReason = `Telegram HTTP ${response.status}`;
+      await db.prepare("UPDATE notifications SET status = ?, attempt_count = ?, last_error = ? WHERE id = ?")
+        .bind(attempt === delays.length ? "failed" : "queued", attempt, safeReason, notificationId).run();
+    } catch (error) {
+      const safeReason = error?.name === "AbortError" ? "Telegram 逾時" : "Telegram 連線失敗";
+      await db.prepare("UPDATE notifications SET status = ?, attempt_count = ?, last_error = ? WHERE id = ?")
+        .bind(attempt === delays.length ? "failed" : "queued", attempt, safeReason, notificationId).run();
+    }
+  }
+}
+
+async function queueListingNotification(db, listingId, payload, context, env) {
+  // Notification delivery is ancillary: a missing migration or Telegram config must not undo a listing.
+  try {
+    const message = `RoomRadar｜收到一筆新房源刊登\n地區：${payload.city} ${payload.district}\n月租：NT$ ${payload.monthly_rent.toLocaleString("zh-TW")}\n請登入管理後台查看並審核。`;
+    const configured = Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID);
+    const inserted = await db.prepare(`
+      INSERT OR IGNORE INTO notifications (event_key, event_type, title, message, channel, status, listing_id, last_error)
+      VALUES (?, 'listing_created', '收到新房源刊登', ?, 'telegram', ?, ?, ?)
+    `).bind(`listing:${listingId}:created`, message, configured ? "queued" : "disabled", listingId,
+      configured ? null : "Telegram 尚未設定").run();
+    if (inserted.meta.changes && configured) {
+      context.waitUntil(deliverTelegramNotification(db, inserted.meta.last_row_id, env));
+    }
+  } catch {
+    // Do not log database input or block the user's successful submission for an optional notification.
+    console.warn("RoomRadar notification queue unavailable; apply the notifications migration.");
+  }
+}
+
+async function handle(request, env, context) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204 });
   if (!env.DB) return errorResponse("Cloudflare D1 尚未綁定到 Pages Function。", 503);
   const url = new URL(request.url);
@@ -152,7 +220,8 @@ async function handle(request, env) {
 
   if (path === "/api/health" && request.method === "GET") {
     await db.prepare("SELECT 1").first();
-    return responseJson({ ok: true, database: "D1" });
+    const notificationTable = await first(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'notifications'");
+    return responseJson({ ok: true, database: "D1", notifications: notificationTable ? "ready" : "migration_required", version: APP_VERSION, commit: env.CF_PAGES_COMMIT_SHA || null });
   }
 
   if (path === "/api/listings" && request.method === "GET") {
@@ -211,6 +280,7 @@ async function handle(request, env) {
         return errorResponse(saved.error, saved.status);
       }
     }
+    await queueListingNotification(db, listingId, payload, context, env);
     return responseJson({ ok: true, id: listingId }, 201);
   }
 
@@ -314,6 +384,22 @@ async function handle(request, env) {
       const listings = listingRows.map(listingFromRow);
       return responseJson({ listings, users, favorites, posters, counts: { listings: listings.length, users: users.length, favorites: favorites.length, posters: posters.length } });
     }
+    if (path === "/api/admin/notifications" && request.method === "GET") {
+      const rows = await all(db, `SELECT id, event_type, title, message, channel, status, attempt_count, last_error, listing_id, created_at, sent_at
+        FROM notifications ORDER BY created_at DESC LIMIT 100`);
+      return responseJson({ items: rows });
+    }
+    if (parts[2] === "notifications" && parts.length === 5 && parts[4] === "retry" && request.method === "POST") {
+      if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return errorResponse("請先在 Cloudflare 設定 TELEGRAM_BOT_TOKEN 與 TELEGRAM_CHAT_ID。", 409);
+      const notificationId = Number(parts[3]);
+      if (!Number.isInteger(notificationId) || notificationId < 1) return errorResponse("找不到通知紀錄", 404);
+      const row = await first(db, "SELECT id, status FROM notifications WHERE id = ?", notificationId);
+      if (!row) return errorResponse("找不到通知紀錄", 404);
+      if (row.status === "queued") return errorResponse("這筆通知仍在處理中。", 409);
+      await db.prepare("UPDATE notifications SET status = 'queued', attempt_count = 0, last_error = NULL, sent_at = NULL WHERE id = ?").bind(notificationId).run();
+      context.waitUntil(deliverTelegramNotification(db, notificationId, env));
+      return responseJson({ ok: true, status: "queued", message: "已排入重送；請稍後重新整理紀錄。" }, 202);
+    }
     if (parts[2] === "listings" && parts.length === 4) {
       const listingId = Number(parts[3]);
       if (request.method === "PUT") {
@@ -357,9 +443,11 @@ async function handle(request, env) {
 
 export async function onRequest(context) {
   try {
-    return withCors(await handle(context.request, context.env));
+    const response = withCors(await handle(context.request, context.env, context));
+    console.log(`RoomRadar ${context.request.method} ${new URL(context.request.url).pathname} ${response.status}`);
+    return response;
   } catch (error) {
-    console.error("RoomRadar API error", error);
+    console.error(`RoomRadar ${context.request.method} ${new URL(context.request.url).pathname} 500 ${error?.name || "UnknownError"}`);
     return withCors(errorResponse("伺服器處理失敗，請稍後再試。", 500));
   }
 }
