@@ -47,6 +47,24 @@ CREATE TABLE IF NOT EXISTS posters (
   uploaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_key TEXT NOT NULL UNIQUE,
+  event_type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  message TEXT NOT NULL,
+  channel TEXT NOT NULL DEFAULT 'telegram',
+  status TEXT NOT NULL CHECK (status IN ('queued', 'sent', 'failed', 'disabled')),
+  attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count BETWEEN 0 AND 3),
+  last_error TEXT,
+  listing_id INTEGER REFERENCES listings(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  sent_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notifications_status ON notifications(status);
+
 INSERT INTO listings (title,description,city,district,address_area,monthly_rent,management_fee,electricity_rate,water_fee,internet_fee,room_type,area_ping,floor,equipment,image_url)
 SELECT '採光通風・近捷運獨立套房','安靜巷弄，生活機能完整，適合重視通勤與採光的學生。','臺北市','大安區','科技大樓站步行 6 分鐘',12500,800,5.5,0,300,'獨立套房',7.2,'5 樓 / 共 7 樓','["獨立衛浴","冷氣","洗衣機","網路"]',''
 WHERE NOT EXISTS (SELECT 1 FROM listings);
